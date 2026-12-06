@@ -1,5 +1,4 @@
 #!/bin/sh
-# shellcheck shell=dash
 #
 # deco-vlan: carry a Deco's IoT and guest Wi-Fi networks on their own 802.1Q VLANs in access
 # point mode.
@@ -32,12 +31,14 @@ NETWORKS='iot guest'
 
 # The configuration: a VLAN ID per network, empty for a network that is left alone.
 IOT_VLAN='' GUEST_VLAN='' VERSION=unknown
-# shellcheck source=/dev/null
 [ -r "$SELF_DIR/config" ] && . "$SELF_DIR/config"
 
 # What the watcher knows about the unit, looked up now and then.
 TICK=0 ROLE='' MODE='' CABLE='' LAST=''
 IOT_RADIOS='' GUEST_RADIOS='' GUEST_ISOLATE=1
+# tc u32 at a negative offset is refused by some kernels. "bad" means the uplink filter is
+# ebtables from then on. EB_* remembers the ebtables chain last installed for a bridge.
+TC_U32='' FILTER='' EB_GUEST='' EB_IOT='' IPT_GUEST='' IPT_IOT=''
 
 # The links to the rest of the mesh. A link is a backhaul radio, e.g. "ath23", or an Ethernet
 # port, e.g. "eth0.1". The stock firmware gives every Ethernet port its own VLAN towards the CPU,
@@ -103,7 +104,6 @@ backhaul() {
 # up at once; the mesh software sends broadcasts over exactly one of them, and that one is the
 # uplink. An Ethernet port of type "relay" is an ordinary port for wired clients.
 sort_backhaul() {
-    # shellcheck disable=SC2046
     set -- $(backhaul)
     [ $# -ge 3 ] || return 1
     children='' uplink=''
@@ -215,6 +215,15 @@ prune() {
     done
 }
 
+# Keep clients of one radio from reaching each other. They share a bridge port, so the
+# isolation flag does not separate them. The firmware's ap_isolate does.
+pin_ap_isolate() {
+    local radio=$1 want=$2 ctrl
+    exists "$radio" || return 0
+    ctrl=/var/run/hostapd-$(uci -q get "wireless.$radio.device")
+    hostapd_cli -i "$radio" -p "$ctrl" set ap_isolate "$want" >/dev/null 2>&1
+}
+
 # Make the clients of a radio reconnect, so that they ask for an address in the network the
 # radio now belongs to.
 kick() {
@@ -236,13 +245,98 @@ move() {
     log "moved $radio to $to"
 }
 
-# Let the VLAN through the Ethernet switch for the uplink. The switch drops tagged frames whose
-# VLAN it does not know. With the uplink on an Ethernet port, the VLAN gets the two members
-# that port's own VLAN has, the port and the CPU, both tagged. With the uplink on a radio the
-# switch does not need the VLAN.
-switch_vlan() {
-    local table tagged untagged have want=''
-    table=$(ssdk_sh vlan entry show 2>/dev/null)
+# True when $table is the ssdk VLAN table: "[vid]:", "[tagged_member]:", "[untagged_member]:".
+ssdk_table() {
+    printf '%s\n' "$table" | grep -q '\[vid\]:' &&
+        printf '%s\n' "$table" | grep -q '\[tagged_member\]:' &&
+        printf '%s\n' "$table" | grep -q '\[untagged_member\]:'
+}
+
+# "switch1 2 6t" for an uplink "eth1.4": the swconfig device, with VLAN mode on, whose VLAN 4
+# has one untagged port and one tagged port. The tagged port is the CPU.
+swconfig_of() {
+    local native=${1#*.} dev on ports p plain='' tagged=''
+    command -v swconfig >/dev/null 2>&1 || return 1
+    for dev in $(swconfig list 2>/dev/null | sed -n 's/^Found: \([^ ]*\) .*/\1/p'); do
+        on=$(swconfig dev "$dev" get enable_vlan 2>/dev/null) || continue
+        [ "$on" = 1 ] || continue
+        ports=$(swconfig dev "$dev" vlan "$native" get ports 2>/dev/null) || continue
+        plain='' tagged=''
+        for p in $ports; do
+            case $p in
+                *t) [ -z "$tagged" ] && tagged=$p ;;
+                *) [ -z "$plain" ] && plain=$p ;;
+            esac
+        done
+        if [ -n "$plain" ] && [ -n "$tagged" ]; then
+            echo "$dev $plain $tagged"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# The same port list, whatever the order and the spacing.
+same_ports() {
+    [ "$(echo "$1" | tr ' ' '\n' | sed '/^$/d' | sort)" = \
+        "$(echo "$2" | tr ' ' '\n' | sed '/^$/d' | sort)" ]
+}
+
+# Take $VID off every swconfig switch where it is tagged only. A row that still has an
+# untagged port is one of the firmware's per-port VLANs.
+swconfig_clear() {
+    local dev ports p plain
+    command -v swconfig >/dev/null 2>&1 || return 0
+    for dev in $(swconfig list 2>/dev/null | sed -n 's/^Found: \([^ ]*\) .*/\1/p'); do
+        ports=$(swconfig dev "$dev" vlan "$VID" get ports 2>/dev/null) || continue
+        [ -n "$ports" ] || continue
+        plain=0
+        for p in $ports; do
+            case $p in
+                *t) ;;
+                *) plain=1 ;;
+            esac
+        done
+        [ "$plain" = 1 ] && continue
+        swconfig dev "$dev" vlan "$VID" set ports '' >/dev/null 2>&1 || continue
+        swconfig dev "$dev" set apply >/dev/null 2>&1 || continue
+        log "switch: VLAN $VID removed"
+    done
+}
+
+# Program $VID through swconfig. With the uplink on an Ethernet port, the VLAN gets the two
+# members that port's own VLAN has, the port and the CPU, both tagged. With the uplink on a
+# radio the switch does not need the VLAN.
+switch_swconfig() {
+    local uplink=$1 found dev plain tagged have want p
+    case $uplink in
+        eth*)
+            found=$(swconfig_of "$uplink") || return 1
+            set -- $found
+            dev=$1 plain=$2 tagged=$3
+            want="${plain}t ${tagged}"
+            have=$(swconfig dev "$dev" vlan "$VID" get ports 2>/dev/null)
+            for p in $have; do
+                case $p in
+                    *t) ;;
+                    *)
+                        log "switch: VLAN $VID is a firmware port VLAN, leaving it"
+                        return 1
+                        ;;
+                esac
+            done
+            same_ports "$have" "$want" && return 0
+            swconfig dev "$dev" vlan "$VID" set ports "$want" >/dev/null 2>&1 || return 1
+            swconfig dev "$dev" set apply >/dev/null 2>&1 || return 1
+            log "switch: VLAN $VID tagged on port $plain and CPU port ${tagged%t}"
+            ;;
+        *) swconfig_clear ;;
+    esac
+}
+
+# Program $VID through ssdk_sh, from the table in $table.
+switch_ssdk() {
+    local tagged untagged have want='' own_untagged
     case $1 in
         eth*)
             tagged=$(echo "$table" | switch_members "${1#*.}" tagged)
@@ -251,6 +345,13 @@ switch_vlan() {
             want=$(printf '0x%x' $((tagged | untagged)))
             ;;
     esac
+    # A firmware port VLAN has an untagged member (the port itself). deco-vlan's own entries
+    # are tagged only. Never delete the firmware's.
+    own_untagged=$(echo "$table" | switch_members "$VID" untagged)
+    if [ -n "$own_untagged" ] && [ "$((own_untagged))" -ne 0 ]; then
+        log "switch: VLAN $VID is a firmware port VLAN, leaving it"
+        return 1
+    fi
     have=$(echo "$table" | switch_members "$VID" tagged)
     [ "$have" = "$want" ] && return 0
     [ -n "$have" ] && ssdk_sh vlan entry del "$VID" >/dev/null 2>&1
@@ -264,17 +365,219 @@ switch_vlan() {
     log "switch: VLAN $VID tagged on port $(port_of "$untagged") and CPU port $(port_of "$tagged")"
 }
 
+# Let the VLAN through the Ethernet switch for the uplink. The switch drops tagged frames whose
+# VLAN it does not know. ssdk_sh is used when its table has the member masks. swconfig is used
+# when the firmware programs the switch that way, as on a Realtek RTL8367.
+switch_vlan() {
+    local table
+    table=$(ssdk_sh vlan entry show 2>/dev/null)
+    if ssdk_table; then
+        switch_ssdk "$1"
+        return
+    fi
+    switch_swconfig "$1"
+}
+
+# "isolated" since Linux 4.18. Older Qualcomm kernels call the same switch "isolate_mode".
+port_flag() {
+    if [ -e "$1/isolated" ]; then
+        echo isolated
+    elif [ -e "$1/isolate_mode" ]; then
+        echo isolate_mode
+    fi
+}
+
+# br-lan is always up, so its ports answer for every bridge on the unit.
+lan_isolates() {
+    local path
+    for path in "/sys/class/net/$LAN/brif"/*; do
+        [ -e "$path" ] || continue
+        [ -n "$(port_flag "$path")" ] && return 0
+    done
+    return 1
+}
+
+eb_chain() { echo "dv${BR#br}"; }
+
+eb_saved() {
+    case $BR in
+        br-guest) [ "$1" = "$EB_GUEST" ] ;;
+        br-iot) [ "$1" = "$EB_IOT" ] ;;
+        *) return 1 ;;
+    esac
+}
+
+eb_store() {
+    case $BR in
+        br-guest) EB_GUEST=$1 ;;
+        br-iot) EB_IOT=$1 ;;
+    esac
+}
+
+# The router's address as six colon-separated bytes, from the file the firmware keeps it in.
+router_mac() {
+    local raw
+    raw=$(tr 'A-F' 'a-f' <"$ROUTER" 2>/dev/null | tr -d ' \r:')
+    case $raw in
+        *[!0-9a-f]*) return 1 ;;
+    esac
+    [ ${#raw} -eq 12 ] || return 1
+    echo "$raw" | sed 's/\(..\)/\1:/g; s/:$//'
+}
+
+eb_clear() {
+    local chain
+    chain=$(eb_chain)
+    ebtables -D FORWARD --logical-in "$BR" -j "$chain" 2>/dev/null
+    ebtables -F "$chain" 2>/dev/null
+    ebtables -X "$chain" 2>/dev/null
+    eb_store ''
+}
+
+# Keep the ports of one bridge apart, and let the uplink hear the router only, on a kernel
+# that has no isolation flag. Frames may arrive from the uplink when the router sent them and
+# may leave through the uplink. Until that address is known, every frame from the uplink is
+# dropped. A guest can still forge it; the reply is dropped, because its source is the guest.
+eb_apply() {
+    local up=$1 mac='' key chain
+    if [ "$ISOLATE" = 1 ]; then
+        mac=$(router_mac) || mac=''
+    fi
+    key="$ISOLATE|$up|$mac"
+    eb_saved "$key" && return 0
+    if [ "$ISOLATE" != 1 ]; then
+        eb_clear
+        eb_store "$key"
+        return 0
+    fi
+    chain=$(eb_chain)
+    ebtables -N "$chain" 2>/dev/null
+    ebtables -F "$chain" >/dev/null 2>&1 || return 1
+    if [ -n "$up" ] && [ -n "$mac" ]; then
+        ebtables -A "$chain" -i "$up" -s "$mac" -j ACCEPT >/dev/null 2>&1 || return 1
+    fi
+    if [ -n "$up" ]; then
+        ebtables -A "$chain" -i "$up" -j DROP >/dev/null 2>&1 || return 1
+        ebtables -A "$chain" -o "$up" -j ACCEPT >/dev/null 2>&1 || return 1
+    fi
+    ebtables -A "$chain" -j DROP >/dev/null 2>&1 || return 1
+    ebtables -D FORWARD --logical-in "$BR" -j "$chain" 2>/dev/null
+    ebtables -A FORWARD --logical-in "$BR" -j "$chain" >/dev/null 2>&1 || return 1
+    eb_store "$key"
+    if [ -n "$up" ] && [ -n "$mac" ]; then
+        log "$BR hears only the router, $mac, through $up"
+    elif [ -n "$up" ]; then
+        log "$BR drops every frame from $up until the router is known"
+    fi
+}
+
+ipt_chain() { echo "dv${BR#br-}"; }
+
+ipt_saved() {
+    case $BR in
+        br-guest) [ "$1" = "$IPT_GUEST" ] ;;
+        br-iot) [ "$1" = "$IPT_IOT" ] ;;
+        *) return 1 ;;
+    esac
+}
+
+ipt_store() {
+    case $BR in
+        br-guest) IPT_GUEST=$1 ;;
+        br-iot) IPT_IOT=$1 ;;
+    esac
+}
+
+# One iptables (or ip6tables) chain: frames that enter through the uplink are dropped unless
+# the router sent them. Bridged IP is passed to these tables when bridge-nf-call-iptables is
+# on. The chain is not inserted while the network is open.
+ipt_setup() {
+    local bin=$1 up=$2 mac=$3 chain=$4
+    command -v "$bin" >/dev/null 2>&1 || return 0
+    "$bin" -N "$chain" 2>/dev/null
+    "$bin" -F "$chain" >/dev/null 2>&1 || return 1
+    if [ "$ISOLATE" = 1 ] && [ -n "$up" ]; then
+        if [ -n "$mac" ]; then
+            "$bin" -A "$chain" -m physdev --physdev-in "$up" -m mac ! --mac-source "$mac" -j DROP \
+                >/dev/null 2>&1 || return 1
+        else
+            "$bin" -A "$chain" -m physdev --physdev-in "$up" -j DROP >/dev/null 2>&1 || return 1
+        fi
+    fi
+    "$bin" -D FORWARD -j "$chain" 2>/dev/null
+    if [ "$ISOLATE" = 1 ]; then
+        "$bin" -I FORWARD 1 -j "$chain" >/dev/null 2>&1 || return 1
+    else
+        "$bin" -X "$chain" 2>/dev/null
+    fi
+}
+
+ipt_clear() {
+    local chain saved=$ISOLATE
+    chain=$(ipt_chain)
+    ISOLATE=0
+    ipt_setup iptables '' '' "$chain" || true
+    ipt_setup ip6tables '' '' "$chain" || true
+    ISOLATE=$saved
+    ipt_store ''
+}
+
+ipt_apply() {
+    local up=$1 mac='' key chain
+    if [ "$ISOLATE" = 1 ]; then
+        mac=$(router_mac) || mac=''
+    fi
+    key="ipt|$ISOLATE|$up|$mac"
+    ipt_saved "$key" && return 0
+    chain=$(ipt_chain)
+    ipt_setup iptables "$up" "$mac" "$chain" || return 1
+    ipt_setup ip6tables "$up" "$mac" "$chain" || true
+    ipt_store "$key"
+    if [ "$ISOLATE" != 1 ]; then
+        return 0
+    fi
+    if [ -n "$up" ] && [ -n "$mac" ]; then
+        log "$BR hears only the router, $mac, through $up"
+    elif [ -n "$up" ]; then
+        log "$BR drops every frame from $up until the router is known"
+    fi
+}
+
+# The tc filter could not be installed. ebtables does the same job when the kernel has its
+# filter table; iptables does it when bridged IP is visible there.
+guard_eb() {
+    if command -v ebtables >/dev/null 2>&1 && ebtables -L >/dev/null 2>&1; then
+        TC_U32=bad
+        FILTER=eb
+        eb_apply "$1"
+        return
+    fi
+    if command -v iptables >/dev/null 2>&1; then
+        TC_U32=bad
+        FILTER=ipt
+        ipt_apply "$1"
+        return
+    fi
+    return 1
+}
+
 # Set the isolation flag on every member. The kernel does not forward between two isolated
 # ports, so with every port isolated except the uplink, a client reaches upstream and nothing
-# else.
+# else. Without that flag, ebtables does it.
 isolate() {
-    local up=$1 path want have
+    local up=$1 path want have flag
+    if ! lan_isolates; then
+        command -v ebtables >/dev/null 2>&1 && eb_apply "$up"
+        return 0
+    fi
     for path in "/sys/class/net/$BR/brif"/*; do
-        [ -e "$path/isolated" ] || continue
+        [ -e "$path" ] || continue
+        flag=$(port_flag "$path")
+        [ -n "$flag" ] || continue
         want=$ISOLATE
         [ "${path##*/}" = "$up" ] && want=0
-        read -r have <"$path/isolated"
-        [ "$have" = "$want" ] || echo "$want" >"$path/isolated"
+        read -r have <"$path/$flag"
+        [ "$have" = "$want" ] || echo "$want" >"$path/$flag"
     done
 }
 
@@ -286,28 +589,59 @@ isolate() {
 # the router did not send. The stock firmware confines its guests to the router as well, and
 # keeps the router's MAC address in $ROUTER.
 #
-# The filter goes in once the router has been heard in this network with that address, so
-# that a network whose router has another address keeps working.
+# Until that address is known, every frame from the uplink is dropped. A guest can still forge
+# the address as a source; frames coming back are dropped, because their source is the guest.
 guard() {
-    local up=$1 mac='' key no
-    [ "$ISOLATE" = 1 ] && mac=$(tr 'A-F' 'a-f' 2>/dev/null <$ROUTER)
-    key=$(echo "$mac" | tr -d ':')
-    [ ${#key} = 12 ] || key=''
-    if [ -n "$key" ] && [ "$(tc filter show dev "$up" parent ffff: 2>/dev/null |
-        grep -c -e "match ${key%????}/ffffffff at -8" -e "match ${key#????????}0000/ffff0000 at -4")" = 2 ]; then
+    local up=$1 mac='' key='' shown
+    if [ "$TC_U32" = bad ]; then
+        [ "$ISOLATE" != 1 ] && tc qdisc del dev "$up" ingress 2>/dev/null
+        if [ "$FILTER" = ipt ]; then
+            ipt_apply "$up"
+        else
+            eb_apply "$up"
+        fi
+        return
+    fi
+    if [ "$ISOLATE" != 1 ]; then
+        tc qdisc del dev "$up" ingress 2>/dev/null && log "$BR hears everything through $up"
         return 0
     fi
-    tc qdisc del dev "$up" ingress 2>/dev/null && log "$BR hears everything through $up"
-    [ -n "$key" ] || return 0
-    no=$(($(cat "/sys/class/net/$up/brport/port_no")))
-    brctl showmacs "$BR" | awk -v n="$no" -v m="$mac" '$1 == n && $2 == m { heard = 1 } END { exit !heard }' ||
+    mac=$(tr 'A-F' 'a-f' 2>/dev/null <$ROUTER | tr -d ' \r')
+    key=$(printf '%s' "$mac" | tr -d ':')
+    case "$key" in *[!0-9a-f]*) key='' ;; esac
+    [ ${#key} -eq 12 ] || key=''
+    shown=$(tc filter show dev "$up" parent ffff: 2>/dev/null)
+    if [ -n "$key" ]; then
+        if [ "$(printf '%s\n' "$shown" | grep -c \
+            -e "match ${key%????}/ffffffff at -8" \
+            -e "match ${key#????????}0000/ffff0000 at -4")" = 2 ]; then
+            return 0
+        fi
+    elif printf '%s\n' "$shown" | grep -q "match 00000000/00000000 at 0" &&
+        ! printf '%s\n' "$shown" | grep -q " at -8"; then
         return 0
-    tc qdisc add dev "$up" handle ffff: ingress || return 1
+    fi
+    tc qdisc del dev "$up" ingress 2>/dev/null
+    tc qdisc add dev "$up" handle ffff: ingress || {
+        guard_eb "$up"
+        return
+    }
+    if [ -z "$key" ]; then
+        if ! tc filter add dev "$up" parent ffff: prio 2 protocol all u32 \
+            match u32 0 0 at 0 action drop; then
+            tc qdisc del dev "$up" ingress 2>/dev/null
+            guard_eb "$up"
+            return
+        fi
+        log "$BR drops every frame from $up until the router is known"
+        return 0
+    fi
     # The source address is the six bytes that end two bytes before the payload.
     if ! tc filter add dev "$up" parent ffff: prio 1 protocol all u32 \
         match u32 "0x${key%????}" 0xffffffff at -8 match u16 "0x${key#????????}" 0xffff at -4 action ok; then
-        tc qdisc del dev "$up" ingress
-        return 1
+        tc qdisc del dev "$up" ingress 2>/dev/null
+        guard_eb "$up"
+        return
     fi
     tc filter add dev "$up" parent ffff: prio 2 protocol all u32 match u32 0 0 at 0 action drop
     log "$BR hears only the router, $mac, through $up"
@@ -316,6 +650,8 @@ guard() {
 # Undo everything for one network. Its radios go back into the LAN bridge.
 release() {
     local radio path port
+    command -v ebtables >/dev/null 2>&1 && eb_clear
+    command -v iptables >/dev/null 2>&1 && ipt_clear
     for radio in $RADIOS; do move "$radio" "$BR" $LAN; done
     if exists "$BR"; then
         for path in "/sys/class/net/$BR/brif"/*; do
@@ -367,7 +703,11 @@ ensure() {
         fi
         bridge_up || continue
         # Isolation first: the radios leave the LAN even while there is no path upstream.
-        for radio in $RADIOS; do move "$radio" $LAN "$BR"; done
+        for radio in $RADIOS; do
+            move "$radio" $LAN "$BR"
+            # Clients of one radio share a bridge port. ap_isolate is what separates them.
+            [ "$network" = guest ] && pin_ap_isolate "$radio" "$ISOLATE"
+        done
         if [ -n "$uplink" ]; then
             # One path upstream at any moment, or two would form a loop: what the bridge
             # should not have goes before the uplink comes.
@@ -409,6 +749,22 @@ network=$network vlan=$VID isolated=$ISOLATE"
 
 running() { [ -r $PIDFILE ] && grep -qs deco-vlan "/proc/$(cat $PIDFILE)/cmdline"; }
 
+# The watcher stays off until the unit has been up this long. uninstall starts a command
+# through cron, and that can take 150 s, so the stock period has to outlast it. A second
+# start during the wait aims at the same deadline. Past it, an install or a firewall reload
+# starts at once.
+BOOT_READY=300
+
+boot_wait() {
+    local up=${1%%.*}
+    up=${up:-0}
+    if [ "$up" -ge "$BOOT_READY" ]; then
+        echo 0
+    else
+        echo $((BOOT_READY - up))
+    fi
+}
+
 watch() {
     running && exit 0
     echo $$ >$PIDFILE
@@ -441,7 +797,6 @@ stop() {
 # The VLAN ID a configuration file gives a network.
 configured() { (
     IOT_VLAN='' GUEST_VLAN=''
-    # shellcheck source=/dev/null
     . "$1"
     use "$2"
     echo "$VID"
@@ -462,9 +817,11 @@ install() {
         done
     fi
     mkdir -p $INSTALL_DIR || return 1
+    chmod 700 $INSTALL_DIR || return 1
     if [ "$SELF_DIR" != "$INSTALL_DIR" ]; then
         cp "$SELF_DIR/deco-vlan.sh" "$SELF_DIR/boot.sh" "$SELF_DIR/config" $INSTALL_DIR/ || return 1
     fi
+    chmod 600 $INSTALL_DIR/deco-vlan.sh $INSTALL_DIR/boot.sh $INSTALL_DIR/config || return 1
     if [ "$(uci -q get firewall.deco_vlan.path)" != "$INSTALL_DIR/boot.sh" ]; then
         uci set firewall.deco_vlan=include
         uci set firewall.deco_vlan.path=$INSTALL_DIR/boot.sh
@@ -478,7 +835,6 @@ install() {
 # Stop the watcher and undo the given networks, or all of them.
 release_networks() {
     local network
-    # shellcheck disable=SC2086
     [ $# -gt 0 ] || set -- $NETWORKS
     stop
     refresh
@@ -502,7 +858,13 @@ main() {
     export PATH=/usr/sbin:/usr/bin:/sbin:/bin
     case $1 in
         # Called from the firewall start-up at boot and on every firewall reload.
-        boot) (sh "$SELF_DIR/deco-vlan.sh" watch </dev/null >/dev/null 2>&1 &) ;;
+        # The subshell is backgrounded so the include returns at once. The wait is inside it.
+        boot) (
+            trap '' HUP
+            read -r up _ </proc/uptime || up=0
+            sleep "$(boot_wait "$up")"
+            exec sh "$SELF_DIR/deco-vlan.sh" watch </dev/null >/dev/null 2>&1
+        ) >/dev/null 2>&1 & ;;
         watch) watch ;;
         stop) stop ;;
         install) install ;;

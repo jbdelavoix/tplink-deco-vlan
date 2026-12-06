@@ -12,6 +12,7 @@ import logging
 import socket
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,13 @@ SSH_PORT = 20001
 TMPSVR = ("127.0.0.1", 20002)
 CONNECT_ATTEMPTS = 4
 
+# The RSA host key is the same on every unit of a model and only signs with SHA-1. The key a
+# unit generates at boot is ECDSA. Refuse the shared key even if a library default changes.
+HOST_KEY_ALGORITHMS = frozenset(
+    {"ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"}
+)
+DISABLED_HOST_KEYS = ["ssh-rsa", "ssh-dss", "rsa-sha2-256", "rsa-sha2-512"]
+
 CRONTAB = "/etc/crontabs/root"
 CRON_UPDATE = "/etc/crontabs/cron.update"  # names the users whose crontab crond should reload
 RUNNER = "/tmp/deco-vlan-runner"
@@ -33,20 +41,31 @@ RUNNER_START = 150  # seconds: crond has to reload the crontab and reach the nex
 RUNNER_CHECK = 4  # seconds between looks at whether the runner is still there
 
 # A polling command runner, started by one cron tick. It lives in /tmp, so a reboot removes it,
-# and it stops by itself when nobody has used it for ten minutes.
+# and it stops by itself when nobody has used it for ten minutes. Commands are taken only from
+# a root-owned file, and the files are mode 600.
 RUNNER_SCRIPT = rf"""#!/bin/sh
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
 D={RUNNER}
 [ -e $D.pid ] && kill -0 "$(cat $D.pid)" 2>/dev/null && exit 0
 echo $$ > $D.pid
+chmod 600 $D.pid $D.sh 2>/dev/null
 idle=0
 while [ $idle -lt 600 ]; do
     if [ -f $D.cmd ]; then
-        idle=0
-        mv $D.cmd $D.run
-        sh $D.run > $D.tmp 2>&1
-        echo "exit=$?" >> $D.tmp
-        mv $D.tmp $D.out
+        if [ ! -O $D.cmd ]; then
+            rm -f $D.cmd
+        else
+            idle=0
+            chmod 600 $D.cmd
+            mv $D.cmd $D.run
+            chmod 600 $D.run
+            sh $D.run > $D.tmp 2>&1
+            echo "exit=$?" >> $D.tmp
+            chmod 600 $D.tmp
+            mv $D.tmp $D.out
+            chmod 600 $D.out
+        fi
     fi
     [ -e $D.stop ] && break
     idle=$((idle + 1))
@@ -54,7 +73,13 @@ while [ $idle -lt 600 ]; do
 done
 rm -f $D.pid $D.stop $D.run $D.sh
 """
-CRON_LINE = f"* * * * * (/bin/sh {RUNNER}.sh >/dev/null 2>&1 &)\n"
+# Drop a script that is not root's before running it. chmod cannot change the owner.
+CRON_LINE = (
+    "* * * * * (umask 077; "
+    f"[ -e {RUNNER}.sh ] && [ ! -O {RUNNER}.sh ] && rm -f {RUNNER}.sh; "
+    f"chmod 600 {RUNNER}.sh 2>/dev/null; "
+    f"/bin/sh {RUNNER}.sh >/dev/null 2>&1 &)\n"
+)
 
 
 class DecoError(Exception):
@@ -68,6 +93,33 @@ class LoginError(DecoError):
 def fingerprint(key: paramiko.PKey) -> str:
     digest = hashlib.sha256(key.asbytes()).digest()
     return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
+
+
+def accept_host_key(
+    host: str,
+    transport: paramiko.Transport,
+    known_hosts: "KnownHosts",
+    confirm: Callable[[str], bool] | None,
+) -> str | None:
+    """Check the key, ask when it is new or replaced, and record it only after a yes."""
+    key = transport.get_remote_server_key()
+    require_host_key(key)
+    note = known_hosts.assess(host, key)
+    if note is None:
+        return None
+    if confirm is None or not confirm(f"{host}: {note}"):
+        raise DecoError(f"{host}: host key was not accepted; the password was not sent")
+    known_hosts.record(host, key)
+    return note
+
+
+def require_host_key(key: paramiko.PKey) -> None:
+    """Refuse anything but the per-unit ECDSA key. The password has not been sent yet."""
+    if key.get_name() not in HOST_KEY_ALGORITHMS:
+        raise DecoError(
+            f"host key algorithm {key.get_name()} is refused; the password was not sent. "
+            "tplink-deco-vlan accepts the ECDSA key the Deco generates at boot."
+        )
 
 
 class KnownHosts:
@@ -89,10 +141,15 @@ class KnownHosts:
                     case [host, kind, key]:
                         self._keys[host] = (kind, key)
 
-    def check(self, host: str, key: paramiko.PKey) -> str | None:
-        """Accept or refuse a host key. Returns a note when the key was recorded or replaced."""
+    def assess(self, host: str, key: paramiko.PKey) -> str | None:
+        """Decide what a host key is, without recording it and without sending a password.
+
+        Returns a note when the key is new or may replace the recorded one. A changed key is
+        refused unless `accept_changed` is set.
+        """
         seen = (key.get_name(), key.get_base64())
-        known = self._keys.get(host)
+        with self._lock:
+            known = self._keys.get(host)
         if known == seen:
             return None
         if known is not None and not self.accept_changed:
@@ -100,28 +157,42 @@ class KnownHosts:
                 f"{host}: host key {fingerprint(key)} differs from the one recorded in "
                 f"{self.path}; the password was not sent. A Deco makes a new key at every boot: "
                 "if this unit has restarted since the last contact, run the command again with "
-                "--new-host-key."
+                "-k."
             )
+        verb = "is new" if known is None else "replaces the recorded one"
+        return f"host key {fingerprint(key)} {verb}"
+
+    def record(self, host: str, key: paramiko.PKey) -> None:
+        """Remember a host key that the caller has accepted."""
+        seen = (key.get_name(), key.get_base64())
         with self._lock:
             self._keys[host] = seen
-            lines = [f"{h} {kind} {key}\n" for h, (kind, key) in sorted(self._keys.items())]
+            lines = [f"{h} {kind} {value}\n" for h, (kind, value) in sorted(self._keys.items())]
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.path.with_suffix(".tmp")
             temporary.write_text("".join(lines))
+            temporary.chmod(0o600)
             temporary.replace(self.path)
-        verb = "recorded" if known is None else "replaces the recorded one"
-        return f"host key {fingerprint(key)} {verb}"
+            self.path.chmod(0o600)
 
 
 class Deco:
     """An authenticated session with one unit."""
 
-    def __init__(self, host: str, email: str, password: str, known_hosts: KnownHosts) -> None:
+    def __init__(
+        self,
+        host: str,
+        email: str,
+        password: str,
+        known_hosts: KnownHosts,
+        *,
+        confirm: Callable[[str], bool] | None = None,
+    ) -> None:
         self.host = host
         self._sequence = int(time.time()) % 100000
         self._transport = self._connect(host)
         try:
-            self.host_key_note = known_hosts.check(host, self._transport.get_remote_server_key())
+            self.host_key_note = accept_host_key(host, self._transport, known_hosts, confirm)
             self._session = Session(self._login(email, password))
         except BaseException:
             self._transport.close()
@@ -137,7 +208,10 @@ class Deco:
         error: Exception | None = None
         for attempt in range(CONNECT_ATTEMPTS):
             try:
-                transport = paramiko.Transport(socket.create_connection((host, SSH_PORT), 8))
+                transport = paramiko.Transport(
+                    socket.create_connection((host, SSH_PORT), 8),
+                    disabled_algorithms={"keys": DISABLED_HOST_KEYS},
+                )
                 transport.start_client(timeout=10)
             except (OSError, EOFError, paramiko.SSHException) as e:
                 error = e

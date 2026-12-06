@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 FIXTURES = Path(__file__).parent / "fixtures"
-SCRIPT = Path(__file__).parents[1] / "src" / "deco_vlan" / "payload" / "deco-vlan.sh"
+SCRIPT = Path(__file__).parents[1] / "deco_vlan" / "payload" / "deco-vlan.sh"
 
 
 @pytest.fixture
@@ -124,7 +124,8 @@ def guard(run, tmp_path):
     router = tmp_path / "gw_mac"
     router.write_text("A4:F8:FF:1E:AE:60\n")
 
-    def guard(isolate=1, port=3, shown=":"):
+    def guard(isolate=1, port=3, shown=":", mac="A4:F8:FF:1E:AE:60\n"):
+        router.write_text(mac)
         code = GUARD.format(router=router, isolate=isolate, port=port, shown=shown)
         return run(code).splitlines()
 
@@ -140,8 +141,14 @@ def test_isolated_network_hears_only_the_router_through_its_uplink(guard):
     ]
 
 
-def test_no_filter_until_the_router_is_heard_through_the_uplink(guard):
-    assert guard(port=5) == []
+def test_uplink_drops_every_frame_until_the_router_address_is_known(guard):
+    assert guard(mac="") == [
+        "qdisc add dev eth1.80 handle ffff: ingress",
+        (
+            "filter add dev eth1.80 parent ffff: prio 2 protocol all u32 "
+            "match u32 0 0 at 0 action drop"
+        ),
+    ]
 
 
 def test_no_filter_for_a_network_that_is_not_isolated(guard):
@@ -195,7 +202,219 @@ def test_a_network_without_a_vlan_is_left_alone(run):
     assert run('IOT_VLAN=70; use guest; echo "[$VID]"') == "[]"
 
 
-def test_vlan_ids_are_read_from_a_configuration_file(run, tmp_path):
-    (tmp_path / "config").write_text("IOT_VLAN=70\nGUEST_VLAN=\nVERSION=1\n")
+@pytest.mark.parametrize(
+    "text",
+    ["IOT_VLAN=70\nGUEST_VLAN=\nVERSION=1\n", "IOT_VLAN='70'\nGUEST_VLAN=''\nVERSION='1'\n"],
+)
+def test_vlan_ids_are_read_from_a_configuration_file(run, tmp_path, text):
+    (tmp_path / "config").write_text(text)
     code = f'echo "[$(configured {tmp_path}/config iot)][$(configured {tmp_path}/config guest)]"'
     assert run(code) == "[70][]"
+
+
+def test_switch_leaves_a_firmware_port_vlan_in_place(run):
+    code = r"""
+        log() { printf '%s\n' "$*"; }
+        ssdk_sh() {
+            if [ "$1 $2 $3" = "vlan entry show" ]; then
+                printf '%s\n' \
+                    '[vid]:1' '[tagged_member]:0x20    [untagged_member]:0x2' \
+                    '[vid]:2' '[tagged_member]:0x20    [untagged_member]:0x4'
+            fi
+        }
+        VID=2
+        switch_vlan eth0.1 || true
+        switch_vlan ath23 || true
+    """
+    out = run(code)
+    assert out.count("firmware port VLAN") == 2
+    assert "tagged on port" not in out
+    assert "removed" not in out
+
+
+def test_switch_recreates_a_vlan_that_has_no_untagged_member(run):
+    code = r"""
+        log() { printf '%s\n' "$*"; }
+        ssdk_sh() {
+            if [ "$1 $2 $3" = "vlan entry show" ]; then
+                printf '%s\n' \
+                    '[vid]:1' '[tagged_member]:0x20    [untagged_member]:0x2' \
+                    '[vid]:70' '[tagged_member]:0x20    [untagged_member]:0x0'
+            fi
+        }
+        VID=70
+        switch_vlan eth0.1
+        switch_vlan ath23
+    """
+    out = run(code)
+    assert "VLAN 70 tagged on port" in out
+    assert "VLAN 70 removed" in out
+    assert "firmware" not in out
+
+
+def test_swconfig_tags_the_uplink_port_and_the_cpu(run, tmp_path):
+    log = tmp_path / "sw"
+    code = rf"""
+        log() {{ printf '%s\n' "$*"; }}
+        ssdk_sh() {{ echo 'This request is not support'; }}
+        swconfig() {{
+            printf '%s\n' "$*" >> "{log}"
+            case "$*" in
+                list) printf '%s\n' 'Found: switch0 - QCA MP' 'Found: switch1 - RTL8367SC' ;;
+                "dev switch0 get enable_vlan") echo 0 ;;
+                "dev switch1 get enable_vlan") echo 1 ;;
+                "dev switch1 vlan 4 get ports") echo '2 6t' ;;
+                "dev switch1 vlan 70 get ports") echo ;;
+            esac
+        }}
+        VID=70
+        switch_vlan eth1.4
+    """
+    out = run(code)
+    assert "VLAN 70 tagged on port 2 and CPU port 6" in out
+    text = log.read_text()
+    assert "dev switch1 vlan 70 set ports 2t 6t" in text
+    assert "dev switch1 set apply" in text
+    assert "dev switch0 vlan" not in text
+
+
+def test_swconfig_leaves_a_firmware_port_vlan_in_place(run, tmp_path):
+    log = tmp_path / "sw"
+    code = rf"""
+        log() {{ printf '%s\n' "$*"; }}
+        ssdk_sh() {{ echo 'This request is not support'; }}
+        swconfig() {{
+            printf '%s\n' "$*" >> "{log}"
+            case "$*" in
+                list) echo 'Found: switch1 - RTL8367SC' ;;
+                "dev switch1 get enable_vlan") echo 1 ;;
+                "dev switch1 vlan 4 get ports") echo '2 6t' ;;
+            esac
+        }}
+        VID=4
+        switch_vlan eth1.4 || true
+    """
+    out = run(code)
+    assert "firmware port VLAN" in out
+    assert "set ports" not in log.read_text()
+
+
+def test_swconfig_removes_a_tagged_vlan_when_the_uplink_is_a_radio(run, tmp_path):
+    log = tmp_path / "sw"
+    code = rf"""
+        log() {{ printf '%s\n' "$*"; }}
+        ssdk_sh() {{ echo 'This request is not support'; }}
+        swconfig() {{
+            printf '%s\n' "$*" >> "{log}"
+            case "$*" in
+                list) echo 'Found: switch1 - RTL8367SC' ;;
+                "dev switch1 vlan 70 get ports") echo '2t 6t' ;;
+            esac
+        }}
+        VID=70
+        switch_vlan ath23
+    """
+    out = run(code)
+    assert "VLAN 70 removed" in out
+    text = log.read_text()
+    assert "dev switch1 vlan 70 set ports" in text
+    assert "dev switch1 set apply" in text
+
+
+def test_ebtables_accepts_only_the_router_on_the_uplink(run, tmp_path):
+    router = tmp_path / "gw"
+    router.write_text("A4:F8:FF:1E:AE:60\n")
+    log = tmp_path / "eb"
+    code = rf"""
+        log() {{ :; }}
+        ebtables() {{ printf '%s\n' "$*" >> "{log}"; }}
+        ROUTER="{router}" BR=br-guest ISOLATE=1
+        eb_apply eth1.80
+        eb_apply eth1.80
+    """
+    run(code)
+    assert log.read_text().splitlines() == [
+        "-N dv-guest",
+        "-F dv-guest",
+        "-A dv-guest -i eth1.80 -s a4:f8:ff:1e:ae:60 -j ACCEPT",
+        "-A dv-guest -i eth1.80 -j DROP",
+        "-A dv-guest -o eth1.80 -j ACCEPT",
+        "-A dv-guest -j DROP",
+        "-D FORWARD --logical-in br-guest -j dv-guest",
+        "-A FORWARD --logical-in br-guest -j dv-guest",
+    ]
+
+
+def test_uplink_drops_every_frame_in_ebtables_until_the_router_is_known(run, tmp_path):
+    router = tmp_path / "gw"
+    router.write_text("\n")
+    log = tmp_path / "eb"
+    code = rf"""
+        log() {{ :; }}
+        ebtables() {{ printf '%s\n' "$*" >> "{log}"; }}
+        ROUTER="{router}" BR=br-guest ISOLATE=1
+        eb_apply eth1.80
+    """
+    run(code)
+    lines = log.read_text().splitlines()
+    assert "-A dv-guest -i eth1.80 -s" not in "\n".join(lines)
+    assert "-A dv-guest -i eth1.80 -j DROP" in lines
+    assert "-A dv-guest -o eth1.80 -j ACCEPT" in lines
+
+
+def test_guard_uses_ebtables_when_the_u32_filter_is_refused(run, tmp_path):
+    router = tmp_path / "gw"
+    router.write_text("A4:F8:FF:1E:AE:60\n")
+    log = tmp_path / "eb"
+    code = rf"""
+        log() {{ :; }}
+        tc() {{ return 1; }}
+        ebtables() {{ printf '%s\n' "$*" >> "{log}"; }}
+        ROUTER="{router}" BR=br-guest ISOLATE=1
+        guard eth1.80
+    """
+    run(code)
+    assert "-s a4:f8:ff:1e:ae:60" in log.read_text()
+
+
+def test_guard_uses_iptables_when_ebtables_has_no_kernel_table(run, tmp_path):
+    router = tmp_path / "gw"
+    router.write_text("A4:F8:FF:1E:AE:60\n")
+    log = tmp_path / "ipt"
+    code = rf"""
+        log() {{ :; }}
+        tc() {{ return 1; }}
+        ebtables() {{ return 1; }}
+        iptables() {{ printf '%s\n' "$*" >> "{log}"; }}
+        ip6tables() {{ printf '%s\n' "v6 $*" >> "{log}"; }}
+        ROUTER="{router}" BR=br-guest ISOLATE=1
+        guard eth1.80
+        guard eth1.80
+    """
+    run(code)
+    lines = log.read_text().splitlines()
+    rule = (
+        "-A dvguest -m physdev --physdev-in eth1.80 -m mac ! --mac-source a4:f8:ff:1e:ae:60 -j DROP"
+    )
+    assert lines.count(rule) == 1
+    assert "-I FORWARD 1 -j dvguest" in lines
+    assert "v6 -I FORWARD 1 -j dvguest" in lines
+
+
+def test_a_reboot_stays_stock_for_five_minutes_and_a_later_start_does_not(run):
+    assert run("boot_wait 45.2") == "255"
+    assert run("boot_wait 200") == "100"
+    assert run("boot_wait 300") == "0"
+    assert run("boot_wait 4000.1") == "0"
+
+
+def test_guest_radios_keep_client_isolation(run, tmp_path):
+    log = tmp_path / "hostapd"
+    code = f"""
+        exists() {{ return 0; }}
+        uci() {{ echo wifi0; }}
+        hostapd_cli() {{ printf '%s\\n' "$*" >> "{log}"; }}
+        pin_ap_isolate ath01 1
+    """
+    run(code)
+    assert log.read_text().strip() == "-i ath01 -p /var/run/hostapd-wifi0 set ap_isolate 1"

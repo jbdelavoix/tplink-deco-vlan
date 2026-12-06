@@ -10,10 +10,13 @@ Every Deco listens on TCP port 20001 with a Dropbear SSH server. It accepts the 
 network. The user name is the SHA-1 of the TP-Link ID e-mail address, in hex. The password is
 the TP-Link ID password.
 
+A command given no address scans the IPv4 networks of this computer for that port and an SSH
+banner, and uses the lowest address it finds. A network wider than a /22 is not scanned.
+
 There is no shell. The session allows one thing, a TCP forward to `127.0.0.1:20002` on the Deco,
 where `tmpsvr` listens. `tmpsvr` is the service behind the Deco app. It takes numbered requests
 ("opcodes") with a JSON body and runs the matching handler as root. Its framing is described in
-[`src/deco_vlan/tmp.py`](../src/deco_vlan/tmp.py).
+[`deco_vlan/tmp.py`](../deco_vlan/tmp.py).
 
 Two handlers are enough to do anything.
 
@@ -22,31 +25,34 @@ Two handlers are enough to do anything.
 | `0x00F0` | `{"params": {"file": path}}` | returns the file's contents, binary files included |
 | `0xC456` | `{"params": {"file": path, "content": text}}` | writes the file and always answers success |
 
-The second handler never reports a failure, so deco-vlan reads every file back after writing it.
+The second handler never reports a failure, so tplink-deco-vlan reads every file back after writing it.
 
 `tmpsvr` holds a table of all its opcodes, 612 on this firmware. The app's setting for automatic
 firmware updates is among them (`0x427E` to read, `0x427F` to write), and
-`deco-vlan auto-update` uses it.
+`tplink-deco-vlan auto-update` uses it.
 
-After 10 rejected logins a unit refuses logins for two hours, so deco-vlan stops at the first
+After 10 rejected logins a unit refuses logins for two hours, so tplink-deco-vlan stops at the first
 rejection instead of trying the next unit.
 
 ### Host keys
 
 The server presents a 2048-bit RSA key that is identical on all units, and an ECDSA key that the
-unit generates at boot and keeps in RAM. The RSA key only signs with SHA-1, which current SSH
-libraries refuse, so deco-vlan pins the ECDSA key. That key changes at every reboot, and the
-README says how that is handled.
+unit generates at boot and keeps in RAM. The RSA key only signs with SHA-1. tplink-deco-vlan refuses
+RSA host keys (`ssh-rsa`, `rsa-sha2-256`, `rsa-sha2-512`) and pins the ECDSA key. On first
+contact, and when `-k` allows a replacement, it shows the fingerprint and asks
+before sending the password. The README says how a reboot is handled.
 
 ### Finding the other units
 
 Every unit keeps the list of mesh members in `/tmp/sync-server/mesh_dev_list`, with the
-address, role, model and firmware of each. deco-vlan reads it from the unit it was pointed at.
+address, role, model and firmware of each. tplink-deco-vlan reads it from the unit it was pointed at.
+The hardware revision is `product_ver` in `/tmp/productinfo`, the factory file copied into RAM
+(`1.2.0` is shown as v1.2). When that file has no revision, the list's `hw_ver` is used.
 
 ## Running commands
 
 No handler runs a command as such. A command injection has been reported in another handler,
-and deco-vlan does not use it. It uses cron in four steps.
+and tplink-deco-vlan does not use it. It uses cron in four steps.
 
 1. It writes a small polling script to `/tmp/deco-vlan-runner.sh`.
 2. It appends one line to `/etc/crontabs/root` that starts the script, and it writes `root` to
@@ -56,8 +62,9 @@ and deco-vlan does not use it. It uses cron in four steps.
 4. It removes the line again.
 
 The script then waits for a file with commands, runs it, and leaves the output in another file.
-`/tmp` and `/etc` are in RAM on a Deco, so none of this survives a reboot. The script exits when
-it has been idle for ten minutes.
+It runs a command file only when root owns it, and it keeps the runner files mode 600. The cron
+line deletes the script first if root does not own it. `/tmp` and `/etc` are in RAM on a Deco,
+so none of this survives a reboot. The script exits when it has been idle for ten minutes.
 
 ## How a Deco mesh moves traffic
 
@@ -123,7 +130,7 @@ with the port as a member.
 `hyctl show` lists the four ports too, all of type `relay`. That is so on the main unit as
 well, where the gateway is behind one of them.
 
-## What deco-vlan adds
+## What tplink-deco-vlan adds
 
 For each network that is given a VLAN ID, every unit gets three things.
 
@@ -173,7 +180,7 @@ are plain Linux bridges without `hyfi_bridging`, so they must never have two pat
 neighbour. With one uplink per unit the bridges of the mesh form a tree.
 
 The uplink of a satellite is the link `hyctl` shows as `norelay` with `bcast enable`. On
-wireless backhaul that is a radio. When the mesh changes it, deco-vlan moves the VLAN to the
+wireless backhaul that is a radio. When the mesh changes it, tplink-deco-vlan moves the VLAN to the
 new radio, and it takes the old member out before it puts the new one in. In a test the 6 GHz
 link of a satellite was taken down, the mesh switched to 2.4 GHz, and the IoT VLAN followed
 within 3 seconds. The same happened on the way back.
@@ -187,7 +194,7 @@ On a cable it is an Ethernet port. The mesh software then lists that port as `no
     eth1.3      eth     relay    1        enable
 
 When a satellite was plugged into a switch, this showed 9 seconds after the link came up, and
-deco-vlan moved both VLANs to the port within the same second.
+tplink-deco-vlan moved both VLANs to the port within the same second.
 
 The main unit has no such link, because it has no parent. Its uplink is the Ethernet port
 behind which the default gateway's MAC address was learned in `br-lan`. Any unit without a
@@ -199,7 +206,7 @@ the devices on them have no network until an uplink returns.
 ### Through the Ethernet switch
 
 An uplink on an Ethernet port needs the VLAN in the built-in switch. Take `eth0.1`, which is
-switch port 1 behind CPU port 5. deco-vlan creates the VLAN in the switch with those two ports
+switch port 1 behind CPU port 5. tplink-deco-vlan creates the VLAN in the switch with those two ports
 as tagged members, and it adds `eth0.<VLAN>` to the bridge. These commands do the same by hand.
 
     ssdk_sh vlan entry create 70
@@ -209,12 +216,28 @@ as tagged members, and it adds `eth0.<VLAN>` to the bridge. These commands do th
     brctl addif br-iot eth0.70
 
 Port numbers are read from the switch's own table. When the uplink moves to a radio, the VLAN
-is removed from the switch again.
+is removed from the switch again. A VLAN that still has an untagged member is one of the
+firmware's per-port VLANs (1 to 4 on this hardware). The watcher leaves it in place. The
+installer refuses those IDs.
+
+Some units program the switch with `swconfig` instead. On a Deco X50, `ssdk_sh vlan entry show`
+answers that the request is not supported, and the Ethernet switch is a Realtek RTL8367SC
+(`switch1`, CPU on port 6, VLAN mode on). Each LAN port still has its own VLAN towards the CPU:
+port 0 is VLAN 2, port 1 is VLAN 3, port 2 is VLAN 4, shown to the kernel as `eth1.2`, `eth1.3`
+and `eth1.4`. tplink-deco-vlan reads that row and adds the new VLAN with the same two ports, both tagged.
+
+    swconfig dev switch1 vlan 70 set ports '2t 6t'
+    swconfig dev switch1 set apply
+    vconfig add eth1 70
+
+`ssdk_sh` is used when `vlan entry show` prints `[vid]`, `[tagged_member]` and
+`[untagged_member]`. `swconfig` is used when a switch has VLAN mode on and one of VLANs 1 to 8
+has an untagged port and a tagged port. A row that still has an untagged port is left alone.
 
 ### Clients
 
 When a radio changes bridge, the devices on it still hold addresses from the old network.
-deco-vlan disconnects them with `hostapd_cli deauthenticate`, which makes most devices ask for
+tplink-deco-vlan disconnects them with `hostapd_cli deauthenticate`, which makes most devices ask for
 an address again. A DHCP server that is authoritative answers a request for the old address with
 a refusal, and the device starts over. `hostapd` on this firmware is not told which bridge a
 radio is in, so moving the radio does not disturb the WPA handshake.
@@ -222,12 +245,15 @@ radio is in, so moving the radio does not disturb the WPA handshake.
 ### Guest isolation
 
 The stock filter that confines guests belongs to `br-lan`, so it is gone once the guest radios
-are in `br-guest`. deco-vlan replaces it with a feature of the Linux bridge. A port can be
+are in `br-guest`. tplink-deco-vlan replaces it with a feature of the Linux bridge. A port can be
 marked isolated in `/sys/class/net/<port>/brport/isolated`, and the bridge does not forward
 between two isolated ports. Every member of `br-guest` is isolated except the one towards
 upstream. A guest's frames can therefore only travel up, unit by unit, to the router, and frames
 from the router travel down to every guest. Two guests never see each other, whether they are on
-one Deco or on two. The radios keep `ap_isolate=1` as well.
+one Deco or on two. The radios keep `ap_isolate=1` as well. The flag is `isolated` since
+Linux 4.18. Older Qualcomm kernels expose it as `isolate_mode`, and the watcher writes
+whichever file is there. A kernel with neither falls back to an ebtables chain, `dv-guest`,
+jumped from `FORWARD` for `br-guest` only.
 
 The flag follows `wifi.guest.host_isolation`. With "Allow Local Access" switched on in the app,
 no port of `br-guest` is isolated. The members of `br-iot` are never isolated, since IoT devices
@@ -245,10 +271,21 @@ rules. One passes frames whose source address is the router's, and one drops the
     tc filter add dev eth0.80 parent ffff: prio 2 protocol all u32 match u32 0 0 at 0 action drop
 
 The router's address comes from `/proc/hyfi_filter/gw_mac`, where the stock firmware keeps it
-for its own guest filter. The filter is put in only once that address has been learned behind
-the uplink in `br-guest`. A network whose router uses another address there keeps working, at
-the price that guests on two wired Decos can reach each other. The filter follows the uplink
-and the "Allow Local Access" switch, and it is checked every 5 seconds.
+for its own guest filter. The filter is installed as soon as that address is a MAC address.
+Where the kernel refuses the negative offsets, as Linux 4.4 does, the watcher uses ebtables
+when that filter table exists. The Deco X50 kernel has neither: `tc` rejects the match and
+ebtables reports that the filter table is missing, while `bridge-nf-call-iptables` and
+`bridge-nf-call-ip6tables` are on. The filter is then an iptables chain, `dvguest`, inserted
+at the start of `FORWARD`, and the same chain in ip6tables. A frame that enters through the
+uplink is dropped unless its source address is the router's. ARP is not in those tables. The
+watcher tries `tc` once, then ebtables, then iptables, and stays with the one that worked.
+Until then every frame arriving on the uplink is dropped, so guests on two wired Decos cannot
+reach each other while the address is still unknown. A router that uses a different address in
+the guest VLAN leaves the guests with no path. A guest can forge the router's address as the
+source of a frame; the reply is dropped, because its source is the guest. The radios also keep
+`ap_isolate` equal to the isolation flag, since clients of one radio share a bridge port. The
+filter follows the uplink and the "Allow Local Access" switch, and it is checked every 5
+seconds.
 
 ## Keeping it in place
 
@@ -269,7 +306,7 @@ are claimed in the first pass in which they exist.
 
 The watcher writes its state to `/tmp/deco-vlan.status` whenever it changes and at least every
 30 seconds. The first line is about the watcher itself and carries the unit's uptime and the
-watcher's version. One line per network follows. `deco-vlan status` reads that file and the
+watcher's version. One line per network follows. `tplink-deco-vlan status` reads that file and the
 uptime, which needs no command to be run on the unit. A unit that runs an older watcher than the
 installer shows up there.
 
@@ -304,10 +341,16 @@ Install therefore does three things on each unit.
 
 `boot.sh` is one line that starts the watcher in the background, and the watcher does nothing if
 one is already running. Being sourced again at every firewall reload is therefore harmless.
+The include itself returns at once. The backgrounded start then waits until the unit has been
+up for five minutes, and a second include during that wait aims at the same moment. Until then
+the unit is as the stock firmware left it. That window outlasts the 150 s cron can take to
+start a command, so `uninstall` launched once the Deco answers removes the installation before
+the watcher runs. An install, or a firewall reload once the five minutes have passed, starts it
+immediately. Guests stay on the LAN for those five minutes, as they do on the stock firmware.
 
 At boot the firewall starts after the Wi-Fi scripts have been launched. In the reboot that was
-measured it still started 30 seconds before the IoT radio existed. The watcher claims a radio in
-the first pass in which it sees it.
+measured it still started 30 seconds before the IoT radio existed. After the wait, the watcher
+claims a radio in the first pass in which it sees it.
 
 Installing again with other VLAN IDs builds on what is there. A network whose ID stays the same
 is taken over as it stands. A network whose ID changes, or that loses its ID, is taken down
@@ -322,7 +365,7 @@ For anyone trying another model or firmware, these are the assumptions, in the o
 they are likely to break.
 
 1. Port 20001 accepts the TP-Link ID and forwards to `tmpsvr`, and opcodes `0x00F0` and `0xC456`
-   exist. `deco-vlan read HOST /proc/version` checks this.
+   exist. `python -m deco_vlan read HOST /proc/version` checks this.
 2. `/tmp/sync-server/mesh_dev_list` and `/tmp/work_mode` exist. The latter says
    `"work_mode":"FAP"` on the main unit and `"RE"` on satellites.
 3. `crond` runs with `/etc/crontabs`.
@@ -331,16 +374,23 @@ they are likely to break.
 5. `hyctl show` lists the backhaul radios as `<radio>.<vlan>` and the Ethernet ports as
    `eth<n>.<port>`, with the columns shown above.
 6. `vconfig`, `brctl` and `hostapd_cli` exist, with control sockets in
-   `/var/run/hostapd-<radio device>`. The kernel's bridge ports have the `isolated` flag, which
-   needs Linux 4.18 or newer. `tc` has the ingress queue and the `u32` filter, and
-   `/proc/hyfi_filter/gw_mac` holds the router's address.
-7. On a unit on a cable `ssdk_sh vlan entry show` prints `[vid]`, `[tagged_member]` and
-   `[untagged_member]` masks, and each Ethernet port has its own VLAN towards the CPU.
+   `/var/run/hostapd-<radio device>`. Guest separation is the bridge port flag `isolated`
+   (Linux 4.18 or newer) or `isolate_mode`, and an `ebtables` chain when neither file exists.
+   The uplink filter is a `tc` ingress `u32` rule with a negative offset where that match
+   works, an `ebtables` chain where the filter table exists, and an iptables `physdev` plus
+   `mac` rule where bridged IP is passed to iptables. `/proc/hyfi_filter/gw_mac` holds the
+   router's address. The check installs the `tc` filter on `lo` and removes it. When it tries
+   `ebtables` or iptables it creates a private chain and deletes it.
+7. A unit on a cable needs the VLAN in the Ethernet switch, and each Ethernet port has its own
+   VLAN towards the CPU. Either `ssdk_sh vlan entry show` prints `[vid]`, `[tagged_member]` and
+   `[untagged_member]` masks, or `swconfig` lists a switch with VLAN mode on and a per-port VLAN
+   that has one untagged port and one tagged port.
 8. `/etc/config/firewall` supports `config include` and is saved by `saveconfig`, and
-   `/tp_data/user_data` is writable.
+   `/tp_data/user_data` is writable. The check creates a file there and deletes it.
 
-`deco-vlan run` and `deco-vlan read` are there to check each of these on a new model before
-installing anything.
+`python -m deco_vlan check` tests these on every unit and prints what is missing.
+`install` runs the same check and writes nothing when a unit fails it. `run` and `read` are
+there when the check's answer needs a closer look.
 
 Points 4, 5 and 7 are the watcher's parsers, and they are tested against output captured from a
 real unit, in [`tests/fixtures`](../tests/fixtures). To port to another model or firmware,

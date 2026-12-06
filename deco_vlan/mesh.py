@@ -1,7 +1,6 @@
 """The units of one Deco mesh: finding them, reading their state, installing and uninstalling."""
 
 import json
-import re
 import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -16,13 +15,11 @@ INSTALL_DIR = "/tp_data/user_data/deco-vlan"
 STAGE_DIR = "/tmp/deco-vlan-stage"
 STATUS_FILE = "/tmp/deco-vlan.status"
 MESH_LIST = "/tmp/sync-server/mesh_dev_list"
+PRODUCT_INFO = "/tmp/productinfo"
 
 # The watcher rewrites its status file at least every 30 s and stamps it with the unit's uptime.
 # A stamp older than this, in seconds, means the watcher is no longer running.
 STALE = 45
-
-# (model, hardware version) -> firmware versions this has been run on.
-TESTED = {("BE63", "2"): ["1.3.5 Build 26071712 Rel. 18941"]}
 
 Connect = Callable[[str], Deco]
 Step = Callable[[str], None]
@@ -91,12 +88,53 @@ class Status:
         return next((network for network in self.networks if network.name == name), None)
 
 
+def _setting(name: str, value: str) -> str:
+    """One assignment the watcher sources. The value is single-quoted."""
+    quoted = value.replace("'", "'\\''")
+    return f"{name}='{quoted}'\n"
+
+
 def _fields(line: str) -> dict[str, str]:
     return dict(field.split("=", 1) for field in line.split() if "=" in field)
 
 
 def _names(text: str) -> tuple[str, ...]:
     return tuple(filter(None, text.split(",")))
+
+
+def _field(text: str, name: str) -> str:
+    """Return one `name:value` line from the factory product info."""
+    prefix = f"{name}:"
+    for line in text.splitlines():
+        if line.startswith(prefix):
+            return line.removeprefix(prefix).strip()
+    return ""
+
+
+def _revision(text: str) -> str:
+    """Drop trailing `.0` pieces, so `1.2.0` is `1.2` and `1.0.0` is `1`."""
+    parts = text.strip().split(".")
+    if not any(parts):
+        return ""
+    while len(parts) > 1 and parts[-1] == "0":
+        parts.pop()
+    return ".".join(parts)
+
+
+def _hardware(info: dict[str, Any], deco: Deco) -> str:
+    """Return the revision to print for this unit.
+
+    The mesh list carries `hw_ver` on some firmware and not on others. `/tmp/productinfo`
+    is the factory file, and its `product_ver` is the finer revision (`1.2.0` on an X50 v1.2).
+    """
+    text = deco.read_text(PRODUCT_INFO) or ""
+    product = _revision(_field(text, "product_ver"))
+    if product:
+        return product
+    listed = info.get("hw_ver")
+    if listed not in (None, "", "?"):
+        return str(listed)
+    return _revision(_field(text, "hw_ver")) or "?"
 
 
 @dataclass
@@ -120,7 +158,7 @@ class Unit:
             main=info.get("role") == "AP",
             level=work_mode.get("level", 0),
             model=info.get("device_model", "?"),
-            hardware=str(info.get("hw_ver", "?")),
+            hardware=_hardware(info, deco),
             firmware=info.get("fw_version", "?"),
             wired_backhaul=bool(info.get("eth_backhual")),  # the firmware's spelling
         )
@@ -129,25 +167,12 @@ class Unit:
     def ip(self) -> str:
         return self.deco.host
 
-    @property
-    def tested(self) -> bool:
-        return self.firmware in TESTED.get((self.model, self.hardware), [])
-
     def status(self) -> Status:
         """State of the watcher on this unit, from the file it publishes."""
         if not self.deco.exists(f"{INSTALL_DIR}/deco-vlan.sh"):
             return Status()
         uptime = float((self.deco.read_text("/proc/uptime") or "0").split()[0])
         return Status.parse(self.deco.read_text(STATUS_FILE) or "", uptime)
-
-
-@dataclass(frozen=True)
-class Problem:
-    """A reason not to install on a unit. Only the ones that are not fatal can be forced."""
-
-    unit: Unit
-    text: str
-    fatal: bool
 
 
 def discover(host: str, connect: Connect, only: Iterable[str] = ()) -> list[Unit]:
@@ -178,17 +203,51 @@ def discover(host: str, connect: Connect, only: Iterable[str] = ()) -> list[Unit
     return sorted(units, key=lambda unit: (not unit.main, unit.level, unit.ip))
 
 
-def problems(units: Iterable[Unit]) -> list[Problem]:
-    """Check every unit against what the watcher needs and what has been tested."""
-    found = []
-    for unit in units:
-        mode = re.search(r"option mode '(\w+)'", unit.deco.read_text("/etc/config/sysmode") or "")
-        if not mode or mode.group(1) != "AP":
-            found.append(Problem(unit, "not in access point mode", fatal=True))
-        if not unit.tested:
-            text = f"{unit.model} v{unit.hardware} with firmware {unit.firmware} is untested"
-            found.append(Problem(unit, text, fatal=False))
-    return found
+@dataclass(frozen=True)
+class Readiness:
+    """What one unit answered when asked for the watcher's prerequisites."""
+
+    unit: Unit
+    lines: tuple[str, ...]
+
+    @property
+    def ready(self) -> bool:
+        """Every line is an `ok`. An empty answer is not."""
+        return bool(self.lines) and all(line.startswith("ok ") for line in self.lines)
+
+
+def _probe() -> str:
+    return (resources.files("deco_vlan") / "payload" / "check.sh").read_text()
+
+
+def examine(units: list[Unit], *, keep_runners: bool = False) -> list[Readiness]:
+    """Run the prerequisite probe on every unit.
+
+    The runners stay up when `keep_runners` is set, so an install can follow without waiting
+    out another minute for cron.
+    """
+    if not units:
+        return []
+    _start_runners(units)
+    try:
+        with ThreadPoolExecutor(len(units)) as pool:
+            return list(pool.map(_examine, units))
+    finally:
+        if not keep_runners:
+            for unit in units:
+                unit.deco.stop_runner()
+
+
+def _examine(unit: Unit) -> Readiness:
+    try:
+        code, output = unit.deco.run(_probe(), timeout=60)
+    except DecoError as error:
+        return Readiness(unit, (f"bad {error}",))
+    if code != 0:
+        detail = output.strip() or f"exit {code}"
+        return Readiness(unit, (f"bad prerequisite check exited {code}: {detail}",))
+    lines = tuple(line.strip() for line in output.splitlines() if line.strip())
+    return Readiness(unit, lines or ("bad the check printed nothing",))
 
 
 def install(
@@ -204,15 +263,23 @@ def install(
     files = {
         "deco-vlan.sh": (payload / "deco-vlan.sh").read_text(),
         "boot.sh": (payload / "boot.sh").read_text(),
-        "config": f"IOT_VLAN={iot or ''}\nGUEST_VLAN={guest or ''}\nVERSION={__version__}\n",
+        "config": "".join(
+            (
+                _setting("IOT_VLAN", "" if iot is None else str(iot)),
+                _setting("GUEST_VLAN", "" if guest is None else str(guest)),
+                _setting("VERSION", __version__),
+            )
+        ),
     }
     step("Starting a command runner on each unit")
     _start_runners(units)
+    staged = " ".join(f"{STAGE_DIR}/{name}" for name in files)
     for unit in units:
         step(f"Installing on {unit.ip}")
-        _run(unit, f"rm -rf {STAGE_DIR}; mkdir -p {STAGE_DIR}")
+        _run(unit, f"rm -rf {STAGE_DIR}; mkdir -p -m 700 {STAGE_DIR}")
         for name, text in files.items():
             unit.deco.write(f"{STAGE_DIR}/{name}", text)
+        _run(unit, f"chmod 600 {staged}")
         _run(unit, f"sh {STAGE_DIR}/deco-vlan.sh install; rc=$?; rm -rf {STAGE_DIR}; exit $rc")
     for unit in units:
         step(f"Waiting for {unit.ip}")

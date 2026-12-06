@@ -3,6 +3,7 @@
 import json
 
 from deco_vlan import mesh
+from deco_vlan.cli import device
 from deco_vlan.mesh import Status
 
 FIRMWARE = "1.3.5 Build 26071712 Rel. 18941"
@@ -47,7 +48,6 @@ def test_discover_finds_every_addressed_unit_main_first():
     assert [u.ip for u in units] == ["192.168.1.20", "192.168.1.22", "192.168.1.23"]
     assert [u.main for u in units] == [True, False, False]
     assert [u.level for u in units] == [0, 1, 2]
-    assert all(u.tested for u in units)
 
 
 def test_discover_can_be_limited():
@@ -55,23 +55,30 @@ def test_discover_can_be_limited():
     assert [u.ip for u in units] == ["192.168.1.20"]
 
 
-def test_healthy_mesh_has_no_problems_with_a_wired_satellite_in_it():
+def test_wired_satellite_is_marked():
     units = mesh.discover("192.168.1.20", FakeDeco)
     assert [u.wired_backhaul for u in units] == [False, True, False]
-    assert mesh.problems(units) == []
 
 
-def test_router_mode_is_a_fatal_problem():
-    router = {"/etc/config/sysmode": "config config 'sysmode'\n    option mode 'Router'\n"}
-    units = mesh.discover("192.168.1.20", lambda host: FakeDeco(host, router), ["192.168.1.20"])
-    assert [(p.text, p.fatal) for p in mesh.problems(units)] == [("not in access point mode", True)]
+def test_device_line_keeps_the_revision_and_the_build():
+    unit = mesh.Unit(object(), True, 0, "X50", "1.2", "1.4.5 Build 20240828 Rel. 84587", False)
+    assert device(unit) == "X50 v1.2 1.4.5 Build 20240828 Rel. 84587"
+    unknown = mesh.Unit(object(), True, 0, "X50", "?", "1.4.5", False)
+    assert device(unknown) == "X50 1.4.5"
 
 
-def test_untested_firmware_is_flagged():
-    units = mesh.discover("192.168.1.20", FakeDeco, only=["192.168.1.20"])
-    units[0].firmware = "9.9.9"
-    assert not units[0].tested
-    assert [p.fatal for p in mesh.problems(units)] == [False]
+def test_hardware_revision_comes_from_the_factory_file():
+    deco = FakeDeco("192.168.1.20", {"/tmp/productinfo": "product_ver:1.2.0\nhw_ver:1\n"})
+    unit = mesh.Unit.of(deco, {"role": "AP", "device_model": "X50", "fw_version": FIRMWARE})
+    assert (unit.model, unit.hardware) == ("X50", "1.2")
+
+
+def test_mesh_list_hardware_is_used_when_the_factory_file_has_none():
+    unit = mesh.Unit.of(
+        FakeDeco("192.168.1.20"),
+        {"role": "AP", "device_model": "BE63", "hw_ver": "2", "fw_version": FIRMWARE},
+    )
+    assert unit.hardware == "2"
 
 
 STATUS = """\
