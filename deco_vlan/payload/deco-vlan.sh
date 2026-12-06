@@ -378,13 +378,26 @@ switch_vlan() {
     switch_swconfig "$1"
 }
 
-# "isolated" since Linux 4.18. Older Qualcomm kernels call the same switch "isolate_mode".
+# "isolated" since Linux 4.18 keeps two isolated ports from forwarding to each other and still
+# delivers frames from the uplink. Older Qualcomm kernels expose isolate_mode, which drops every
+# frame forwarded to the port, the router's included. isolate() leaves that one at 0.
 port_flag() {
     if [ -e "$1/isolated" ]; then
         echo isolated
     elif [ -e "$1/isolate_mode" ]; then
         echo isolate_mode
     fi
+}
+
+# True when the kernel's only isolation file is isolate_mode.
+kernel_is_isolate_mode() {
+    local path
+    for path in /sys/class/net/$LAN/brif/*; do
+        [ -e "$path" ] || continue
+        [ "$(port_flag "$path")" = isolate_mode ]
+        return
+    done
+    return 1
 }
 
 # br-lan is always up, so its ports answer for every bridge on the unit.
@@ -492,7 +505,7 @@ ipt_store() {
 # the router sent them. Bridged IP is passed to these tables when bridge-nf-call-iptables is
 # on. The chain is not inserted while the network is open.
 ipt_setup() {
-    local bin=$1 up=$2 mac=$3 chain=$4
+    local bin=$1 up=$2 mac=$3 chain=$4 radio
     command -v "$bin" >/dev/null 2>&1 || return 0
     "$bin" -N "$chain" 2>/dev/null
     "$bin" -F "$chain" >/dev/null 2>&1 || return 1
@@ -502,6 +515,15 @@ ipt_setup() {
                 >/dev/null 2>&1 || return 1
         else
             "$bin" -A "$chain" -m physdev --physdev-in "$up" -j DROP >/dev/null 2>&1 || return 1
+        fi
+        # isolate_mode cannot carry this. Drop what a client radio sends or receives except
+        # through the uplink, and let the router's frames through.
+        if kernel_is_isolate_mode; then
+            for radio in $RADIOS; do
+                "$bin" -A "$chain" -m physdev --physdev-is-bridged \
+                    --physdev-out "$radio" ! --physdev-in "$up" -j DROP \
+                    >/dev/null 2>&1 || return 1
+            done
         fi
     fi
     "$bin" -D FORWARD -j "$chain" 2>/dev/null
@@ -527,7 +549,7 @@ ipt_apply() {
     if [ "$ISOLATE" = 1 ]; then
         mac=$(router_mac) || mac=''
     fi
-    key="ipt|$ISOLATE|$up|$mac"
+    key="ipt|$ISOLATE|$up|$mac|$RADIOS"
     ipt_saved "$key" && return 0
     chain=$(ipt_chain)
     ipt_setup iptables "$up" "$mac" "$chain" || return 1
@@ -561,11 +583,19 @@ guard_eb() {
     return 1
 }
 
+# Pass bridged IPv4 through iptables on this bridge. The firmware leaves the switch off, and
+# the bridge filter does nothing until it is on.
+bridge_nf() {
+    [ -e "/sys/class/net/$BR/bridge/nf_call_iptables" ] || return 0
+    echo "$1" >"/sys/class/net/$BR/bridge/nf_call_iptables" 2>/dev/null || true
+}
+
 # Set the isolation flag on every member. The kernel does not forward between two isolated
 # ports, so with every port isolated except the uplink, a client reaches upstream and nothing
-# else. Without that flag, ebtables does it.
+# else. Without that flag, ebtables does it. isolate_mode is not that flag: it drops the
+# uplink too, so those ports stay open and ipt_setup separates the client radios.
 isolate() {
-    local up=$1 path want have flag
+    local up=$1 path want have flag mode=0
     if ! lan_isolates; then
         command -v ebtables >/dev/null 2>&1 && eb_apply "$up"
         return 0
@@ -574,11 +604,14 @@ isolate() {
         [ -e "$path" ] || continue
         flag=$(port_flag "$path")
         [ -n "$flag" ] || continue
+        [ "$flag" = isolate_mode ] && mode=1
         want=$ISOLATE
         [ "${path##*/}" = "$up" ] && want=0
+        [ "$flag" = isolate_mode ] && want=0
         read -r have <"$path/$flag"
         [ "$have" = "$want" ] || echo "$want" >"$path/$flag"
     done
+    [ "$mode" = 1 ] && bridge_nf "$ISOLATE"
 }
 
 # Let an isolated network hear the router and nothing else through its uplink.
